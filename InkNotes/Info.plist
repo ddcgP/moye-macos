@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>墨页</string>
+<key>CFBundleIdentifier</key><string>local.erhai.InkNotes</string>
+<key>CFBundleIconFile</key><string>InkNotes.icns</string>
+<key>CFBundleDisplayName</key><string>墨页</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+<key>CFBundleExecutable</key><string>InkNotes</string>
+<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleShortVersionString</key><string>0.13</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeName</key><string>PDF 与 HTML 笔记</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>com.adobe.pdf</string><string>public.html</string></array>
+</dict></array>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>local.erhai.InkNotes</string><key>CFBundleURLSchemes</key><array><string>inknotes</string></array></dict></array>
+</dict></plist>
