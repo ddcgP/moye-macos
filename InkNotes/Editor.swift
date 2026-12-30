@@ -372,6 +372,7 @@ extension Editor {
                 Capsule().fill(Color(nsColor:colors[color]).opacity(mode == .mark ? opacity : 1)).frame(width:52,height:min(24,thickness*(mode == .mark ? 6 : 1)))
                 Slider(value:$thickness,in:1...10).frame(width:110)
                 Text(String(format:"%.1f pt",thickness*(mode == .mark ? 6 : 1))).monospacedDigit()
+                HoverNibControl()
                 if mode == .pen {PressureControl()}
                 if mode == .mark {Text("不透明度");Slider(value:$opacity,in:0.1...0.85).frame(width:90);Text("\(Int(opacity*100))%")}
             }

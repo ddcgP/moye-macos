@@ -5,7 +5,7 @@ import AppKit
 @MainActor enum SystemDictation {
     static func start(in window:NSWindow)->Bool {
         guard NSApp.keyWindow === window,let input=window.firstResponder as? NSTextView,
-              input.isEditable,!input.isFieldEditor || input.window === window else{return false}
+              input.isEditable,input.window === window else{return false}
         let action=NSSelectorFromString("startDictation:")
         // AppKit may assign a dedicated target to the dynamically inserted item.
         let edit=NSApp.mainMenu?.items.compactMap(\.submenu).first{menu in

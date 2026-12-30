@@ -5,8 +5,8 @@ func height(_ p:PDFPage?) -> CGFloat {
     guard let b=p?.bounds(for:.cropBox), b.width>0 else{return 1131}
     return max(1,800*b.height/b.width)
 }
-func ink(_ stroke:Stroke,_ c:CGContext){
-    if stroke.variableInk(c){return}
+func ink(_ stroke:Stroke,_ c:CGContext,clip:CGRect?=nil){
+    if stroke.variableInk(c,clip:clip){return}
     guard let a=stroke.points.first else{return}
     c.saveGState()
     c.setStrokeColor(colors[stroke.color].withAlphaComponent(stroke.opacity ?? (stroke.marker ? 0.32 : 1)).cgColor)
@@ -17,7 +17,7 @@ func ink(_ stroke:Stroke,_ c:CGContext){
     c.strokePath()
     c.restoreGState()
 }
-func paint(_ s:Sheet,_ p:PDFPage?,_ c:CGContext,showText:Bool=true){
+func paint(_ s:Sheet,_ p:PDFPage?,_ c:CGContext,showText:Bool=true,showInk:Bool=true){
     let h=height(p)
     c.setFillColor(NSColor.white.cgColor); c.fill(CGRect(x:0,y:0,width:800,height:h))
     if let page=p {
@@ -42,7 +42,7 @@ func paint(_ s:Sheet,_ p:PDFPage?,_ c:CGContext,showText:Bool=true){
         c.strokePath()
     }
     if showText {for item in s.items {item.draw()}}
-    for line in s.strokes {ink(line,c)}
+    if showInk {for line in s.strokes {ink(line,c)}}
 }
 func renderPDF(_ n:Note)throws -> Data {
     let data=NSMutableData()
@@ -71,10 +71,131 @@ enum Mode:String,CaseIterable {
 }
 final class PaperView:NSView {
     override var isFlipped:Bool {true}
+    let history=InkPlane()
+    let feedback=InkPlane()
+    private(set) var cursorSuppressed=false
+    private var draftArea=CGRect.null
+    override init(frame:NSRect){
+        super.init(frame:frame)
+        wantsLayer=true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        history.attach(to:self,transient:false)
+        feedback.attach(to:self,transient:true)
+        NotificationCenter.default.addObserver(self,selector:#selector(resetPointer),name:NSApplication.didResignActiveNotification,object:nil)
+        NotificationCenter.default.addObserver(self,selector:#selector(resigned(_:)),name:NSWindow.didResignKeyNotification,object:nil)
+    }
+    required init?(coder:NSCoder){fatalError("PaperView requires a frame")}
+    @objc private func resigned(_ note:Notification){
+        if note.object as? NSWindow === window {resetPointer()}
+    }
+    private func suppressCursor(){
+        guard !cursorSuppressed,window != nil else{return}
+        NSCursor.hide();cursorSuppressed=true
+    }
+    @objc func restoreCursor(){
+        guard cursorSuppressed else{return}
+        NSCursor.unhide();cursorSuppressed=false
+    }
+    override func viewWillMove(toWindow next:NSWindow?){
+        resetPointer();super.viewWillMove(toWindow:next)
+    }
+    override func viewDidHide(){resetPointer();super.viewDidHide()}
+    override func setFrameSize(_ size:NSSize){
+        let changed=size != frame.size
+        super.setFrameSize(size)
+        if changed {refreshNib();needsDisplay=true;history.needsDisplay=true;feedback.needsDisplay=true}
+    }
+    func clearFeedback(){
+        feedback.invalidate(draftArea);draftArea = .null
+    }
     var sheet=Sheet()
     var page:PDFPage?
-    var mode=Mode.read
-    var brush=Stroke(color:0,size:3,marker:false,points:[])
+    var mode=Mode.read {didSet{if oldValue != mode {restoreCursor();refreshNib()}}}
+    var brush=Stroke(color:0,size:3,marker:false,points:[]) {
+        didSet {
+            if oldValue.size != brush.size || oldValue.color != brush.color || oldValue.opacity != brush.opacity {refreshNib()}
+        }
+    }
+    var showHoverNib=true {didSet{if oldValue != showHoverNib {refreshNib()}}}
+    // Keep hiding scoped to the canvas even when the pointer leaves without a click.
+    private static let invisibleNib=NSCursor(image:NSImage(size:NSSize(width:4,height:4),flipped:false){ _ in true },hotSpot:NSPoint(x:2,y:2))
+    private var cachedNib:NSCursor?
+    private var nibTracking:NSTrackingArea?
+    private var appliedNib:NSCursor?
+    private var pendingHover=false
+    private func releaseNib(){
+        if let appliedNib,NSCursor.current === appliedNib {NSCursor.arrow.set()}
+        appliedNib=nil
+    }
+    private func refreshNib(){
+        cachedNib=nil
+        if hoverNib()==nil {releaseNib()}
+        if window != nil {updateTrackingAreas();scheduleHover()}
+    }
+    override func updateTrackingAreas(){
+        super.updateTrackingAreas()
+        let needed=hoverNib() != nil
+        if needed && nibTracking==nil {
+            let area=NSTrackingArea(rect:.zero,options:[.activeInKeyWindow,.inVisibleRect,.mouseEnteredAndExited,.mouseMoved,.cursorUpdate],owner:self,userInfo:nil)
+            addTrackingArea(area);nibTracking=area
+        } else if !needed,let area=nibTracking {
+            removeTrackingArea(area);nibTracking=nil
+        }
+    }
+    private func applyHover(at location:NSPoint){
+        guard let window,window.isKeyWindow,!isHiddenOrHasHiddenAncestor,
+              visibleRect.contains(convert(location,from:nil)),let nib=hoverNib(),
+              let root=window.contentView,root.hitTest(root.superview?.convert(location,from:nil) ?? location) === self else {
+            releaseNib();return
+        }
+        if NSCursor.current !== nib {nib.set()}
+        appliedNib=nib
+    }
+    // SwiftUI can reset the cursor later in the same event. Check again after
+    // dispatch, using the current pointer and hit view, never stale coordinates.
+    private func scheduleHover(){
+        guard !pendingHover,nibTracking != nil else{return}
+        pendingHover=true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else{return}
+            self.pendingHover=false
+            guard let w=self.window,w.isKeyWindow,self.nibTracking != nil else{return}
+            self.applyHover(at:w.mouseLocationOutsideOfEventStream)
+        }
+    }
+    private func handleHover(_ event:NSEvent){
+        applyHover(at:event.locationInWindow)
+        scheduleHover()
+    }
+    override func cursorUpdate(with event:NSEvent){handleHover(event)}
+    override func mouseEntered(with event:NSEvent){handleHover(event)}
+    override func mouseMoved(with event:NSEvent){handleHover(event)}
+    override func mouseExited(with event:NSEvent){releaseNib()}
+    @objc private func resetPointer(){restoreCursor();releaseNib()}
+    func hoverNib()->NSCursor? {
+        guard [.pen,.mark,.line,.box,.oval,.erase].contains(mode),bounds.width>0 else{return nil}
+        if !showHoverNib && mode != .erase {return Self.invisibleNib}
+        if let cachedNib{return cachedNib}
+        let erasing=mode == .erase
+        let diameter=min(60,max(erasing ? 8 : 3,(erasing ? 22 : brush.size)*bounds.width/800))
+        let radius=ceil(diameter/2)+2
+        let color=erasing ? NSColor.systemOrange : colors[brush.color]
+        let hollow=erasing || mode == .mark || diameter>7
+        let alpha=mode == .mark ? brush.opacity ?? 0.32 : 0.12
+        let image=NSImage(size:NSSize(width:2*radius,height:2*radius),flipped:false){ _ in
+            let path=NSBezierPath(ovalIn:NSRect(x:radius-diameter/2,y:radius-diameter/2,width:diameter,height:diameter))
+            NSColor.white.withAlphaComponent(0.9).setStroke()
+            path.lineWidth=2.5;path.stroke()
+            color.withAlphaComponent(hollow ? alpha : 1).setFill();path.fill()
+            if hollow {
+                color.setStroke();path.lineWidth=1;path.stroke()
+            }
+            return true
+        }
+        let nib=NSCursor(image:image,hotSpot:NSPoint(x:radius,y:radius))
+        cachedNib=nib
+        return nib
+    }
     var draft:Stroke?
     var commit:([Stroke])->Void={_ in}
     var moveText:(CGPoint)->Void={_ in}
@@ -88,6 +209,7 @@ final class PaperView:NSView {
     var trackPressure=false
     var tabletSample:(TimeInterval,Double)?
     override func tabletPoint(with event:NSEvent){
+        if !contact && !rightHeld {handleHover(event)}
         tabletSample=(event.timestamp,Double(event.pressure))
     }
     func pressureValue(_ e:NSEvent)->Double?{
@@ -112,13 +234,14 @@ final class PaperView:NSView {
     func finishErase(){
         temporary=false;lastErase=nil;selection=nil;picked=[]
         if removed {removed=false;commit(sheet.strokes)}
-        needsDisplay=true
+        feedback.needsDisplay=true
     }
     func erase(at p:CGPoint){
         pending?.cancel();pending=nil
         if let d=draft,d.points.count>1 && !longHold && !temporary {
             sheet.strokes.append(d);commit(sheet.strokes)
         }
+        if draft != nil {history.replace(sheet.strokes);clearFeedback()}
         draft=nil;temporary=true
         let a=lastErase ?? p
         lastErase=p
@@ -132,8 +255,11 @@ final class PaperView:NSView {
             }
             return false
         }
-        if count != sheet.strokes.count {removed=true;PencilButton.shared.noteErase()}
-        needsDisplay=true
+        if count != sheet.strokes.count {
+            removed=true;history.replace(sheet.strokes);PencilButton.shared.noteErase()
+        }
+        feedback.invalidate(CGRect(x:a.x-13,y:a.y-13,width:26,height:26))
+        feedback.invalidate(CGRect(x:p.x-13,y:p.y-13,width:26,height:26))
     }
     static func hit(_ a:CGPoint,_ b:CGPoint,_ c:CGPoint,_ d:CGPoint,_ r:CGFloat)->Bool{
         if max(a.x,b.x)+r<min(c.x,d.x) || min(a.x,b.x)-r>max(c.x,d.x) || max(a.y,b.y)+r<min(c.y,d.y) || min(a.y,b.y)-r>max(c.y,d.y){return false}
@@ -148,10 +274,10 @@ final class PaperView:NSView {
     }
     override func rightMouseDown(with e:NSEvent){
         guard mode != .read else{return}
-        rightHeld=true;erase(at:point(e))
+        rightHeld=true;suppressCursor();erase(at:point(e))
     }
     override func rightMouseDragged(with e:NSEvent){if rightHeld{erase(at:point(e))}}
-    override func rightMouseUp(with e:NSEvent){rightHeld=false;if temporary{finishErase()}}
+    override func rightMouseUp(with e:NSEvent){rightHeld=false;if !contact {restoreCursor();scheduleHover()};if temporary{finishErase()}}
     override func otherMouseDown(with e:NSEvent){rightMouseDown(with:e)}
     override func otherMouseDragged(with e:NSEvent){rightMouseDragged(with:e)}
     override func otherMouseUp(with e:NSEvent){rightMouseUp(with:e)}
@@ -170,15 +296,18 @@ final class PaperView:NSView {
     override func keyDown(with event:NSEvent){
         if mode == .select && [51,117].contains(event.keyCode) && !picked.isEmpty {
             sheet.strokes=sheet.strokes.enumerated().compactMap{picked.contains($0.offset) ? nil : $0.element}
-            selection=nil;picked=[];commit(sheet.strokes);needsDisplay=true
+            selection=nil;picked=[];history.replace(sheet.strokes);commit(sheet.strokes);feedback.needsDisplay=true
         }else{super.keyDown(with:event)}
     }
     override func draw(_ dirtyRect:NSRect){
         guard let c=NSGraphicsContext.current?.cgContext else{return}
         c.saveGState()
         c.scaleBy(x:bounds.width/800,y:bounds.width/800)
-        paint(sheet,page,c)
-        if let draft {ink(draft,c)}
+        paint(sheet,page,c,showInk:false)
+        c.restoreGState()
+    }
+    func drawFeedback(_ c:CGContext,_ clip:CGRect){
+        if let draft {ink(draft,c,clip:clip)}
         if let p=lastErase,temporary {
             let r=CGRect(x:p.x-11,y:p.y-11,width:22,height:22)
             c.setFillColor(NSColor.systemOrange.withAlphaComponent(0.22).cgColor);c.fillEllipse(in:r)
@@ -188,13 +317,13 @@ final class PaperView:NSView {
             c.setFillColor(NSColor.systemBlue.withAlphaComponent(0.09).cgColor);c.fill(r)
             c.setLineDash(phase:0,lengths:[6,4]);c.setLineWidth(1.6);c.setStrokeColor(NSColor.systemBlue.cgColor);c.stroke(r)
         }
-        c.restoreGState()
     }
     func point(_ e:NSEvent)->CGPoint{
         let p=convert(e.locationInWindow,from:nil)
         return CGPoint(x:p.x*800/bounds.width,y:p.y*800/bounds.width)
     }
     override func mouseDown(with e:NSEvent){
+        if [.pen,.mark,.erase,.line,.box,.oval].contains(mode){suppressCursor()}
         trackPressure=mode == .pen && UserDefaults.standard.object(forKey:"inkPressure") as? Bool != false
         if trackPressure{PressureMeter.shared.begin()}
         pending?.cancel();longHold=false
@@ -215,7 +344,7 @@ final class PaperView:NSView {
             moving=selection?.contains(anchor)==true && !picked.isEmpty
             original=sheet.strokes
             if !moving {picked=[];selection=nil}
-            needsDisplay=true;return
+            feedback.needsDisplay=true;return
         }
         if mode != .read && mode != .erase {draft=brush}
         mouseDragged(with:e)
@@ -244,11 +373,19 @@ final class PaperView:NSView {
         } else if draft != nil{
             let pressure=trackPressure ? pressureValue(e) : nil
             if let pressure {PressureMeter.shared.add(pressure)}
-            draft?.sample(p,pressure:pressure)
+            if let r=draft?.appendTip(p,pressure:pressure),!r.isNull {
+                draftArea=draftArea.union(r);feedback.invalidate(r)
+            }
+            return
         }
-        needsDisplay=true
+        if moving {history.replace(sheet.strokes)}
+        feedback.needsDisplay=true
     }
     override func mouseUp(with e:NSEvent){
+        restoreCursor();scheduleHover()
+        if (mode == .pen || mode == .mark),draft != nil,!temporary {
+            _=draft?.appendTip(point(e),pressure:nil,ending:true)
+        }
         pending?.cancel();pending=nil;contact=false;longHold=false;modifierHeld=false;lastPoint=nil
         if PencilButton.shared.touching === self {PencilButton.shared.touching=nil;PencilButton.shared.clearPulse()}
         if temporary {finishErase();return}
@@ -260,12 +397,22 @@ final class PaperView:NSView {
             original=[]
         }
         if trackPressure {PressureMeter.shared.show()}
-        if let d=draft {sheet.strokes.append(d);draft=nil;commit(sheet.strokes)}
-        else if removed {removed=false;commit(sheet.strokes)}
-        needsDisplay=true
+        if let d=draft,!d.points.isEmpty {
+            sheet.strokes.append(d);draft=nil;history.replace(sheet.strokes);commit(sheet.strokes)
+        } else if removed {removed=false;commit(sheet.strokes)}
+        if mode == .pen || mode == .mark {clearFeedback()} else {feedback.needsDisplay=true}
+    }
+}
+struct HoverNibControl:View {
+    @AppStorage("showHoverNib") var shown=true
+    var body:some View {
+        Toggle(isOn:$shown){Label("显示悬停笔尖",systemImage:shown ? "eye" : "eye.slash")}
+            .toggleStyle(.button).labelStyle(.iconOnly).fixedSize()
+            .help(shown ? "隐藏悬停笔尖" : "显示悬停笔尖")
     }
 }
 struct Paper:NSViewRepresentable {
+    @AppStorage("showHoverNib") var showHoverNib=true
     let sheet:Sheet
     let page:PDFPage?
     var mode=Mode.read
@@ -274,10 +421,25 @@ struct Paper:NSViewRepresentable {
     var moveText:(CGPoint)->Void={_ in}
     func makeNSView(context:Context)->PaperView {PaperView()}
     func updateNSView(_ v:PaperView,context:Context){
-        if mode != v.mode || sheet.id != v.sheet.id || sheet.strokes != v.sheet.strokes {v.selection=nil;v.picked=[]}
-        if v.sheet.id != sheet.id || !v.removed {v.sheet=sheet}
-        v.page=page; v.mode=mode; v.brush=brush
-        v.commit=commit; v.moveText=moveText; v.needsDisplay=true
+        let old=v.sheet
+        let newPage=old.id != sheet.id
+        let backgroundChanged=newPage || v.page !== page || old.text != sheet.text ||
+            old.blocks != sheet.blocks || old.origin != sheet.origin || old.ruled != sheet.ruled || old.pattern != sheet.pattern
+        if mode != v.mode || newPage || (v.selection != nil && old.strokes != sheet.strokes) {
+            v.selection=nil;v.picked=[];v.feedback.needsDisplay=true
+        }
+        if newPage {
+            v.pending?.cancel();v.restoreCursor();v.contact=false;v.temporary=false
+            v.lastErase=nil;v.draft=nil;v.removed=false;v.clearFeedback()
+        }
+        if !v.removed && !v.moving {
+            v.sheet=sheet
+            v.history.replace(sheet.strokes)
+        }
+        v.showHoverNib=showHoverNib
+        v.page=page;v.mode=mode;v.brush=brush
+        v.commit=commit;v.moveText=moveText
+        if backgroundChanged {v.needsDisplay=true}
     }
 }
 import IOKit.hid
@@ -294,11 +456,13 @@ final class PencilButton:ObservableObject {
     private let exclusive=false
     private var history=[String]()
     private var count=0
+    private let logQueue=DispatchQueue(label:"InkNotes.pen-log",qos:.utility)
     private func record(_ line:String){
         let time=String(format:"%.3f",ProcessInfo.processInfo.systemUptime)
         history.append(time+" "+line)
         if history.count>80{history.removeFirst()}
-        try? history.joined(separator:"\n").write(to:Library.localRoot.appendingPathComponent("PencilStatus.txt"),atomically:true,encoding:.utf8)
+        let log=history.joined(separator:"\n")
+        logQueue.async{try? log.write(to:Library.localRoot.appendingPathComponent("PencilStatus.txt"),atomically:true,encoding:.utf8)}
     }
     func noteErase(){record("ink erased")}
     func noteSave(){record("save command")}

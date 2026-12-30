@@ -103,6 +103,8 @@ final class Library:ObservableObject {
     @Published var destination = UserDefaults.standard.string(forKey:"backup") ?? ""
     let root:URL
     static let localRoot = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("InkNotes")
+    // All library writes, including the final synchronous flush, share this queue.
+    private let writes=DispatchQueue(label:"InkNotes.archive-writes",qos:.utility)
     var job:DispatchWorkItem?
     var backupJob:DispatchWorkItem?
     var dirty=false
@@ -118,26 +120,48 @@ final class Library:ObservableObject {
     func changed(){
         generation+=1
         dirty=true
-        status="正在保存…"
+        if status != "正在保存…" {status="正在保存…"}
         job?.cancel()
-        let item=DispatchWorkItem { [weak self] in self?.save() }
+        let stamp=generation
+        let item=DispatchWorkItem { [weak self] in
+            guard let self,self.generation==stamp else{return}
+            self.autosave()
+        }
         job=item
         DispatchQueue.main.asyncAfter(deadline:.now()+0.45,execute:item)
     }
+    private func autosave(){
+        guard dirty,!blocked else{return}
+        let snapshot=db,url=file,stamp=generation
+        writes.async{[weak self] in
+            let result=Result{try writeArchive(snapshot,to:url)}
+            DispatchQueue.main.async{
+                guard let self,self.generation==stamp,self.dirty else{return}
+                self.didWrite(result)
+            }
+        }
+    }
     func save(){
-        guard dirty, !blocked else {return}
-        do {
-            try writeArchive(db,to:file)
+        guard dirty,!blocked else{return}
+        job?.cancel()
+        let snapshot=db,url=file
+        let result=writes.sync{Result{try writeArchive(snapshot,to:url)}}
+        didWrite(result)
+    }
+    private func didWrite(_ result:Result<Void,Error>){
+        switch result {
+        case .failure(let error):status="保存失败";problem=error.localizedDescription
+        case .success:
             dirty=false
             refreshIndex()
             status="已保存在本机"
             if !destination.isEmpty {
                 backupJob?.cancel()
-                let item=DispatchWorkItem { [weak self] in self?.backup() }
+                let item=DispatchWorkItem { [weak self] in self?.backup(background:true) }
                 backupJob=item
                 DispatchQueue.main.asyncAfter(deadline:.now()+4,execute:item)
             }
-        } catch { status="保存失败"; problem=error.localizedDescription }
+        }
     }
     func choose(){
         let panel=NSOpenPanel()
@@ -150,16 +174,28 @@ final class Library:ObservableObject {
         UserDefaults.standard.set(destination,forKey:"backup")
         backup()
     }
-    func backup(){
-        guard !destination.isEmpty, !blocked else{return}
-        do {
-            let defaults=UserDefaults.standard
-            let id=defaults.string(forKey:"device") ?? UUID().uuidString
-            defaults.set(id,forKey:"device")
-            let url=URL(fileURLWithPath:destination).appendingPathComponent("InkNotes-\(id.prefix(8)).json")
-            try writeArchive(db,to:url)
-            status="已写入备份文件夹"
-        } catch {status="备份失败"; problem=error.localizedDescription}
+    func backup(background:Bool=false){
+        guard !destination.isEmpty,!blocked else{return}
+        let defaults=UserDefaults.standard
+        let id=defaults.string(forKey:"device") ?? UUID().uuidString
+        defaults.set(id,forKey:"device")
+        let folder=destination,stamp=generation,snapshot=db
+        let url=URL(fileURLWithPath:folder).appendingPathComponent("InkNotes-\(id.prefix(8)).json")
+        let report:(Result<Void,Error>)->Void = { [weak self] result in
+            guard let self,self.destination==folder else{return}
+            switch result {
+            case .success:if self.generation==stamp {self.status="已写入备份文件夹"}
+            case .failure(let error):self.status="备份失败";self.problem=error.localizedDescription
+            }
+        }
+        if background {
+            writes.async{
+                let result=Result{try writeArchive(snapshot,to:url)}
+                DispatchQueue.main.async{report(result)}
+            }
+        } else {
+            report(writes.sync{Result{try writeArchive(snapshot,to:url)}})
+        }
     }
     func add(_ n:Note){db.notes.insert(n,at:0); current=n.id; changed()}
     func load(_ folder:String,_ types:[UTType]?=nil){

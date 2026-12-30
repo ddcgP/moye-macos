@@ -160,18 +160,24 @@ extension Stroke {
         }
         points.append(point)
     }
-    func variableInk(_ c:CGContext)->Bool{
+    func variableInk(_ c:CGContext,clip:CGRect?=nil)->Bool{
         guard !marker,let samples=pressures,samples.count==points.count,
               let first=points.first,let high=samples.max(),high>0, samples.contains(where:{abs($0-0.5)>0.002}) else{return false}
         c.saveGState();defer{c.restoreGState()}
         c.setFillColor(colors[color].cgColor)
+        let visible=clip?.insetBy(dx:-size-1,dy:-size-1)
         var filtered=samples[0]
         func radius(_ p:Double)->CGFloat{size*(0.15+0.85*pow(max(0,min(p,1)),0.72))}
         var a=first,r=radius(filtered)
         c.fillEllipse(in:CGRect(x:a.x-r,y:a.y-r,width:2*r,height:2*r))
         for i in 1..<points.count {
             let b=points[i]
+            let previous=filtered
             filtered=filtered*0.35+samples[i]*0.65
+            if let v=visible,(max(a.x,b.x)<v.minX || min(a.x,b.x)>v.maxX || max(a.y,b.y)<v.minY || min(a.y,b.y)>v.maxY) {
+                a=b;r = -1;continue
+            }
+            if r<0 {r=radius(previous)}
             let t=radius(filtered),dx=b.x-a.x,dy=b.y-a.y
             let length=hypot(dx,dy)
             if length>0.0001 {

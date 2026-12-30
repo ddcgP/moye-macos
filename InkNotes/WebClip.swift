@@ -155,6 +155,7 @@ struct WebClipView:View {
                     ForEach([Mode.pen,.mark,.erase],id:\.self){tool in
                         Button{mode=tool;region=nil}label:{Image(systemName:tool.icon).foregroundStyle(tool==mode ? accent : Color.primary)}.help(tool.rawValue)
                     }
+                    if mode != .erase {HoverNibControl()}
                     Menu("圈问"){
                         ForEach(RegionTool.allCases,id:\.self){t in Button(t.rawValue){region=t}}
                         Button("退出圈问"){region=nil}

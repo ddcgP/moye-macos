@@ -48,6 +48,7 @@ struct Home:View {
     @LocalState var creating=false
     @LocalState var dragging=false
     @AppStorage("onePlusDirect") var onePlusDirect=true
+    @AppStorage("showHoverNib") var showHoverNib=true
     @AppStorage("disableHoldErase") var disableHoldErase=true
     @LocalState var grid=true
     @LocalState var arxiv=false
@@ -95,6 +96,7 @@ struct Home:View {
             }.padding(.horizontal,12)
             ScrollView {ForEach(lib.db.folders,id:\.self){row("/"+$0,"folder")}}
             Menu("笔侧键 · "+lib.eraserModifier){
+                Toggle("显示悬停笔尖",isOn:$showHoverNib)
                 Toggle("笔尖长按 0.48 秒擦除",isOn:Binding(get:{!disableHoldErase},set:{disableHoldErase = !$0}))
                 Toggle("OnePlus Pencil 侧键直连",isOn:$onePlusDirect)
                 Text("直连仅接收笔的按键报告，可能需要输入监控权限")

@@ -2,7 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build/cache dist
-stage="$(mktemp -d "$PWD/build/package.XXXXXXXX")"
+stage="$(mktemp -d "$PWD/build/.package.XXXXXXXX")"
+# Only the DMG and checksum should outlive this build.
+trap 'rm -rf -- "$stage"' EXIT
 app="$stage/disk/墨页.app"
 version="$(plutil -extract CFBundleShortVersionString raw InkNotes/Info.plist)"
 name="Moye-$version-arm64.dmg"
